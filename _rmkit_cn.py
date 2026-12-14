@@ -826,9 +826,9 @@ def fontconfig_override(font_family: str, remote_path: str) -> str:
 """
 
 
-def refresh_font_cache(ssh_client, *paths: str) -> None:
-    cache_args = " ".join(shlex.quote(path) for path in paths)
-    stdout = ssh_client.exec_checked(f"fc-cache -f -v {cache_args}")
+def refresh_font_cache(ssh_client, font_dir: str) -> None:
+    # fc-cache indexes fonts, not the directory containing fonts.conf.
+    stdout = ssh_client.exec_checked(f"fc-cache -f -v {shlex.quote(font_dir)}")
     logging.info("fc-cache output: %s", stdout.strip())
 
 
@@ -858,7 +858,6 @@ def upload_font(
     fontconfig_temp_path = (
         f"{fontconfig_remote_path}.tmp" if fontconfig_remote_path else None
     )
-    cache_paths = [remote_dir]
     with _font_write_mount(
         ssh_client, remote_dir, fontconfig_remote_path or remote_dir
     ):
@@ -877,7 +876,6 @@ def upload_font(
                 )
                 if _remote_sha256(ssh_client, fontconfig_temp_path) != hashlib.sha256(Path(fontconfig_local_path).read_bytes()).hexdigest():
                     raise RuntimeError("字体配置上传后校验失败，未替换现有配置。")
-                cache_paths.append(fontconfig_dir)
             ssh_client.exec_checked(
                 f"mv -f {shlex.quote(remote_temp_path)} {shlex.quote(remote_path)}"
             )
@@ -887,7 +885,7 @@ def upload_font(
                     f"{shlex.quote(fontconfig_remote_path)}"
                 )
             if refresh_cache:
-                refresh_font_cache(ssh_client, *cache_paths)
+                refresh_font_cache(ssh_client, remote_dir)
         except Exception:
             temp_paths = [remote_temp_path]
             if fontconfig_temp_path:
@@ -1602,7 +1600,7 @@ def _clear_system_font_mirror(
                 {path: None for path in SYSTEM_FONT_ROOT_PATHS},
                 token,
             )
-        refresh_font_cache(ssh_client, SYSTEM_FONT_DIR, SYSTEM_FONTCONFIG_DIR)
+        refresh_font_cache(ssh_client, SYSTEM_FONT_DIR)
     except Exception as exc:
         if expected_home_only is not None:
             try:
@@ -3150,7 +3148,7 @@ def set_active_user_font(
     try:
         ssh_client.exec_checked(f"mkdir -p {shlex.quote(config_dir)}")
         _write_remote_bytes(ssh_client, fontconfig_remote_path, config)
-        refresh_font_cache(ssh_client, directory, config_dir)
+        refresh_font_cache(ssh_client, directory)
         _verify_font_override_matches(ssh_client, remote_path)
         if _remote_sha256(ssh_client, remote_path) != hashlib.sha256(font_data).hexdigest():
             raise RuntimeError("当前字体在设置过程中发生变化，已停止应用。")
@@ -3170,9 +3168,13 @@ def set_active_user_font(
                 )
             else:
                 _write_remote_bytes(ssh_client, fontconfig_remote_path, previous)
-            refresh_font_cache(ssh_client, directory, config_dir)
         except Exception as rollback_exc:
             rollback_errors.append(f"字体配置恢复失败：{rollback_exc}")
+        else:
+            try:
+                refresh_font_cache(ssh_client, directory)
+            except Exception as rollback_exc:
+                rollback_errors.append(f"字体配置已还原，但字体缓存刷新失败：{rollback_exc}")
         if rollback_errors:
             raise RuntimeError(
                 f"{exc} 自动回滚未完整完成：{'；'.join(rollback_errors)}"
@@ -3307,7 +3309,7 @@ def install_user_font_override(
                 f"mv -f {shlex.quote(fontconfig_temp_path)} "
                 f"{shlex.quote(fontconfig_remote_path)}"
             )
-            refresh_font_cache(ssh_client, remote_dir, fontconfig_dir)
+            refresh_font_cache(ssh_client, remote_dir)
 
             _verify_font_override_matches(ssh_client, remote_path)
             if _remote_sha256(ssh_client, remote_path) != hashlib.sha256(font_data).hexdigest():
@@ -3372,7 +3374,7 @@ def install_user_font_override(
                     logging.exception("Could not restore the previous fontconfig")
             if font_replaced or fontconfig_replaced:
                 try:
-                    refresh_font_cache(ssh_client, remote_dir, fontconfig_dir)
+                    refresh_font_cache(ssh_client, remote_dir)
                 except Exception as rollback_exc:
                     rollback_errors.append(f"字体缓存恢复失败：{rollback_exc}")
                     logging.exception("Could not refresh cache after font rollback")
@@ -3694,7 +3696,7 @@ def _remove_managed_font(ssh_client, *, expected_owner: Optional[str] = None) ->
         ssh_client, digest, system_backup_state
     )
     removed = _remove_matching_font(ssh_client, path, digest)
-    refresh_font_cache(ssh_client, FONT_DIR, FONTCONFIG_DIR)
+    refresh_font_cache(ssh_client, FONT_DIR)
     cleanup_paths = (
         FONT_MARKER_PATH,
         f"{FONT_MARKER_PATH}.tmp",
@@ -4002,7 +4004,7 @@ def _install_managed_font(
             )
         rollback(
             "refresh font cache",
-            lambda: refresh_font_cache(ssh_client, FONT_DIR, FONTCONFIG_DIR),
+            lambda: refresh_font_cache(ssh_client, FONT_DIR),
         )
         if not rollback_errors:
             if previous_marker is None:
@@ -4118,7 +4120,7 @@ def recover_managed_font(
         elif current_digest != old_digest:
             ssh_client.exec_checked(f"cp -p {rollback} {target}.tmp")
             ssh_client.exec_checked(f"mv -f {target}.tmp {target}")
-        refresh_font_cache(ssh_client, FONT_DIR, FONTCONFIG_DIR)
+        refresh_font_cache(ssh_client, FONT_DIR)
         _flush_remote_writes(ssh_client)
         if old_marker is None:
             ssh_client.exec_checked(f"rm -f {FONT_MARKER_PATH}")

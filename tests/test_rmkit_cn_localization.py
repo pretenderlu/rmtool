@@ -296,6 +296,10 @@ class FakeSSH:
                     matched = scan_path.text
             return f"{matched or self.active_font}\n"
         if command.startswith("fc-cache -f -v "):
+            # Older RM2 Fontconfig fails when asked to index its XML directory.
+            for path in shlex.split(command)[3:]:
+                if path in (_rmkit_cn.FONTCONFIG_DIR, _rmkit_cn.SYSTEM_FONTCONFIG_DIR):
+                    raise RuntimeError(f"{path}: failed to write cache")
             if self.fail_cache_count:
                 self.fail_cache_count -= 1
                 raise IOError("simulated cache failure")
@@ -3264,6 +3268,39 @@ class RmkitCnLocalizationTests(unittest.TestCase):
             new_path,
         )
 
+    def test_legacy_rm2_refreshes_only_font_directory_and_checks_match(self):
+        directory = _rmkit_cn.USER_FONT_REPOSITORY
+        target = f"{directory}/zwzt.ttf"
+        ssh = FakeSSH({target: b"font"}, firmware="20221208102714", cjk_available=False)
+        with patch.object(_rmkit_cn.storage, "system_free_bytes", return_value=("/", 22254 * 1024)):
+            selected = _rmkit_cn.set_active_user_font(
+                ssh, directory, "zwzt.ttf", lock_screen_support=True
+            )
+        self.assertTrue(selected.active)
+        self.assertIn(_rmkit_cn.FONTCONFIG_FILE, ssh.files)
+        self.assertEqual(ssh.files[_rmkit_cn.SYSTEM_FONT_PATHS[".ttf"]], b"font")
+        commands = [cmd for kind, cmd in ssh.events if kind == "exec"]
+        self.assertEqual([cmd for cmd in commands if cmd.startswith("fc-cache ")],
+                         [f"fc-cache -f -v {directory}"])
+        self.assertEqual(
+            [shlex.split(cmd)[2] for cmd in commands if cmd.startswith("fc-match ")],
+            list(_rmkit_cn.FONT_OVERRIDE_MATCH_PATTERNS),
+        )
+
+    def test_legacy_rm2_match_failure_removes_only_new_config_and_refreshes_fonts(self):
+        directory = _rmkit_cn.USER_FONT_REPOSITORY
+        target = f"{directory}/zwzt.ttf"
+        ssh = FakeSSH(
+            {target: b"font"}, firmware="20221208102714",
+            font_match_paths={"reMarkable Sans:lang=zh-cn": "/usr/share/fonts/default.ttf"},
+        )
+        with self.assertRaisesRegex(RuntimeError, "字体匹配校验失败") as error:
+            _rmkit_cn.set_active_user_font(ssh, directory, "zwzt.ttf", lock_screen_support=False)
+        self.assertNotIn("回滚未完整", str(error.exception))
+        self.assertNotIn(_rmkit_cn.FONTCONFIG_FILE, ssh.files)
+        self.assertEqual(ssh.files[target], b"font")
+        self.assertEqual(ssh.events.count(("exec", f"fc-cache -f -v {directory}")), 2)
+
     def test_set_active_user_font_restores_exact_fontconfig_bytes_on_failure(self):
         font_dir = "/home/root/.local/share/fonts"
         target = f"{font_dir}/candidate.ttf"
@@ -3309,6 +3346,19 @@ class RmkitCnLocalizationTests(unittest.TestCase):
 
         self.assertEqual(ssh.files[_rmkit_cn.FONTCONFIG_FILE], previous)
         self.assertNotIn(f"{_rmkit_cn.FONTCONFIG_FILE}.tmp", ssh.files)
+
+    def test_persistent_font_cache_failure_does_not_misreport_config_restore(self):
+        directory = _rmkit_cn.USER_FONT_REPOSITORY
+        target = f"{directory}/zwzt.ttf"
+        previous = b"<fontconfig/>\r\n"
+        ssh = FakeSSH(
+            {target: b"font", _rmkit_cn.FONTCONFIG_FILE: previous}, fail_cache_count=2,
+        )
+        with self.assertRaisesRegex(RuntimeError, "字体配置已还原，但字体缓存刷新失败") as error:
+            _rmkit_cn.set_active_user_font(ssh, directory, "zwzt.ttf", lock_screen_support=False)
+        self.assertNotIn("字体配置恢复失败", str(error.exception))
+        self.assertEqual(ssh.files[_rmkit_cn.FONTCONFIG_FILE], previous)
+        self.assertEqual(ssh.files[target], b"font")
 
     def test_upload_user_font_restores_replaced_file_when_cache_fails(self):
         font_dir = "/home/root/.local/share/fonts"
